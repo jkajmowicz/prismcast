@@ -115,6 +115,9 @@ const deps: VideoTuneDeps = {
   },
   selectChannel: async (): Promise<ChannelSelectorResult> => mockSelectResult,
 
+  // The diagnosis is this suite's subject, so the sign-in wall recheck ahead of it is off; playback.signInWallRecheck.test.ts covers the recheck.
+  signInWallRecheckMs: 0,
+
   // The real poll is not under test, but its options ARE: the double records each call's phase, its own aborted-at-call state, the tuneSetup poll's aborted state at
   // that moment, and (for videoWait) the embed-gate resolver, so the phase-poll lifecycle tests can assert the poll choreography without a live Chrome.
   startOverlayHandling: async (_page, _profile, options): Promise<void> => {

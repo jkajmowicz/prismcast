@@ -134,11 +134,64 @@ export interface VideoTuneDeps {
   readonly getProviderForSignIn: typeof getProviderForSignIn;
   readonly resolveSignInSubject: typeof resolveSignInSubject;
   readonly selectChannel: typeof selectChannel;
+
+  // How long a failed selection's sign-in wall is watched for clearing before the page is reloaded once. Production leaves it unset for SIGN_IN_WALL_RECHECK_MS;
+  // 0 turns the recheck off, so a selection that fails on a sign-in wall goes straight to the diagnosis.
+  readonly signInWallRecheckMs?: number;
   readonly startOverlayHandling: typeof startOverlayHandling;
 }
 
 const defaultVideoTuneDeps: VideoTuneDeps = { classifyBlockedPage, clock: systemClock, getDomainConfig, getProviderForDomain, getProviderForSignIn, resolveSignInSubject,
   selectChannel, startOverlayHandling };
+
+// How long a failed selection's sign-in wall is watched for clearing on its own before the page is reloaded once, and how often the page is read meanwhile.
+export const SIGN_IN_WALL_RECHECK_MS = 15000;
+export const SIGN_IN_WALL_RECHECK_INTERVAL_MS = 2500;
+
+/**
+ * Reads whether a page shows a sign-in wall, with the indicators the requested URL's provider declares. Nothing is marked or warned: the read is the recheck's
+ * own, ahead of the diagnosis that marks. A TV provider link wall answers no wall, since the site states it rather than a session still restoring.
+ * @param page - The page to read.
+ * @param requestedUrl - The URL the tune navigated to, which selects the provider's indicators.
+ * @param deps - The tune collaborators that resolve the provider and classify the page.
+ * @returns The wall's evidence, or null when the page shows none.
+ */
+async function readSignInWall(page: Page, requestedUrl: string, deps: VideoTuneDeps): Promise<Nullable<string>> {
+
+  const subject = deps.resolveSignInSubject(requestedUrl);
+  const provider = (subject.kind === "signIn") ? deps.getProviderForSignIn(subject.id) : undefined;
+  const classification = await deps.classifyBlockedPage(page, { clock: deps.clock, indicators: provider?.signIn.wall, requestedUrl });
+
+  return ((classification.kind === "authWall") && (classification.providerLink !== true)) ? classification.evidence : null;
+}
+
+/**
+ * Reads the page every SIGN_IN_WALL_RECHECK_INTERVAL_MS for up to the deps' recheck window (SIGN_IN_WALL_RECHECK_MS unless set) until its sign-in wall is gone.
+ * @param page - The page to read.
+ * @param requestedUrl - The URL the tune navigated to.
+ * @param deps - The tune collaborators, whose clock paces the reads.
+ * @param signal - The tune's stream signal, which ends the wait when the stream ends.
+ * @returns True once a read shows no wall, false when the wall stayed for the whole window.
+ */
+async function waitForSignInWallToClear(page: Page, requestedUrl: string, deps: VideoTuneDeps, signal: AbortSignal | undefined): Promise<boolean> {
+
+  const start = deps.clock.monotonic();
+  const windowMs = deps.signInWallRecheckMs ?? SIGN_IN_WALL_RECHECK_MS;
+
+  while((deps.clock.monotonic() - start) < windowMs) {
+
+    // eslint-disable-next-line no-await-in-loop
+    await deps.clock.delay(SIGN_IN_WALL_RECHECK_INTERVAL_MS, signal ? { signal } : {});
+
+    // eslint-disable-next-line no-await-in-loop
+    if((await readSignInWall(page, requestedUrl, deps)) === null) {
+
+      return true;
+    }
+  }
+
+  return false;
+}
 
 // The outcome of the video wait's race: the wait resolved, an embed gate was accepted, a first tune's first manifest was refused and the grace ran out, the
 // requested site's profile selection screen showed, carrying the declared screen and the address to load back once it is passed, or the requested site's stream
@@ -352,7 +405,9 @@ export async function initializePlayback(page: Page, profile: ResolvedSiteProfil
          * The video wait's first-tune reload never adds to this budget, because a tune that ran selection takes none, and it runs only when its own second pass
          * fits the ceiling.
          */
-        if((pass.kind === "absent") && (channelResult.guideUnavailable === true)) {
+        const guideRetried = (pass.kind === "absent") && (channelResult.guideUnavailable === true);
+
+        if(guideRetried) {
 
           // A guide wait the tune's own stream ended answers as a guide that never rendered, but the stream's end says nothing about the page, so a tune whose
           // stream has ended leaves on that stream's reason rather than warning and reloading a page nobody is waiting on.
@@ -368,6 +423,47 @@ export async function initializePlayback(page: Page, profile: ResolvedSiteProfil
           await muteExistingVideos(page);
 
           channelResult = await deps.selectChannel(page, profile, { clock: deps.clock, persistResolution });
+        }
+
+        /* A selection that failed on a sign-in wall may have met a session the site is still restoring: a provider such as Xfinity Stream can show its sign-in
+         * form for a few seconds while a saved sign-in that is still good refreshes, and a tune a moment later plays. So before the diagnosis marks the sign-in
+         * logged out and fails the tune, the page is read again for up to SIGN_IN_WALL_RECHECK_MS for the wall to clear, and a wall that stays is met with one
+         * reload. Either way the channel is selected once more, and only a selection that still fails reaches the diagnosis below. A TV provider link wall is the
+         * site's own statement and takes no recheck, and a tune that already reloaded for its guide, passed a profile selection screen or lost its stream takes
+         * none either, so a selection is never reloaded twice. Unlike the diagnosis, the recheck reads the page with the tuneSetup poll still running: it marks
+         * nothing, and the poll keeps clearing overlays for the second selection.
+         */
+        const recheckMs = deps.signInWallRecheckMs ?? SIGN_IN_WALL_RECHECK_MS;
+
+        if(!channelResult.success && (recheckMs > 0) && (requestedUrl !== undefined) && (pass.kind === "absent") && !guideRetried &&
+          (channelResult.outsidePlan !== true)) {
+
+          const evidence = await readSignInWall(page, requestedUrl, deps);
+
+          if(evidence !== null) {
+
+            streamSignal?.throwIfAborted();
+
+            LOG.warn("Channel selection met a sign-in wall (%s). A saved sign-in can take a moment to restore, so the page is checked again for up to %s and " +
+              "reloaded once if the wall stays.", evidence, formatProseDuration(recheckMs));
+
+            const cleared = await waitForSignInWallToClear(page, requestedUrl, deps, streamSignal);
+
+            if(!cleared) {
+
+              await reloadPage(page, profile, deps.clock);
+            }
+
+            // The page may have auto-played its default channel while it restored or reloaded, so it is muted before the second selection.
+            await muteExistingVideos(page);
+
+            channelResult = await deps.selectChannel(page, profile, { clock: deps.clock, persistResolution });
+
+            if(channelResult.success) {
+
+              LOG.info("The sign-in wall %s, and the channel was selected.", cleared ? "cleared on its own" : "cleared after a reload");
+            }
+          }
         }
 
         if(!channelResult.success) {
