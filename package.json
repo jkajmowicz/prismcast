@@ -95,6 +95,14 @@
     "typescript": "5.9.3",
     "typescript-eslint": "8.75.0"
   },
+  "overrides": {
+    "ffmpeg-for-homebridge": {
+      "tar": "8.1.9"
+    },
+    "nodemon": {
+      "minimatch": "11.0.13"
+    }
+  },
   "allowScripts": {
     "ffmpeg-for-homebridge": true
   }
