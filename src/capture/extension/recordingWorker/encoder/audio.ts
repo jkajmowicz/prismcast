@@ -16,6 +16,10 @@
  * the gap filled with silence ahead of it, and every gap of either sign is reported to the host as an audio gap frame. A difference within half a buffer is the
  * platform's rounding rather than a gap, and the expectation is taken afresh from every real buffer, so no rounding carries forward. The pump runs on the recording
  * worker's own thread, and the queue the document built the track processor with absorbs this thread's pauses, deep enough that an ordinary stall loses no audio at all.
+ *
+ * Because the first buffer's capture time places every chunk after it, the pump opens on a buffer stamped on this worker's own clock. Chrome can stamp a buffer it
+ * delivers while the stream is being transferred on the offscreen document's clock, which reads the document's whole age ahead of this one, so a leading buffer that
+ * reads ahead of this worker's clock is dropped.
  */
 
 import type { ResolvedEncoder } from "../../../protocol.ts";
@@ -37,6 +41,13 @@ export const SILENCE_SLICE_SECONDS = 1;
 
 // Microseconds in a second, which turns frames at a sample rate into the microseconds every capture timestamp reads in.
 const MICROSECONDS_PER_SECOND = 1000000;
+
+/* How far ahead of this worker's clock a leading buffer may read and still be taken, in microseconds. A buffer is captured before it is read, so one stamped on this
+ * clock never reads ahead of it by more than rounding, while one stamped on the offscreen document's clock reads ahead by the document's age when the worker was
+ * created: seconds at the least once a browser serves streams, and hours after a day (measured 2026-12-29 on Chrome 159 on Windows: 8 of 327 recordings opened on
+ * exactly one such buffer).
+ */
+const FOREIGN_CLOCK_TOLERANCE_US = 100000;
 
 // The byte an unsigned 8-bit sample holds at silence, the midpoint of its range.
 const U8_SILENCE = 0x80;
@@ -229,11 +240,13 @@ export function silenceInit(layout: AudioBufferLayout, frames: number, timestamp
  */
 export interface StartAudioEncodingOptions {
 
+  // Reads this worker's own monotonic clock in microseconds, the clock the transferred stream's buffers are stamped against.
+  readonly nowUs: () => number;
+
   // Called with the encoder's or the track processor's failure, or a buffer the uncompressed sink refuses.
   readonly onError: (error: unknown) => void;
 
-  // Called once, when the pump reads its first audio buffer, with that buffer's capture timestamp in microseconds on this worker's clock, the realm the
-  // transferred stream's buffers are stamped against.
+  // Called once, when the pump reads its first audio buffer stamped on this worker's clock, with that buffer's capture timestamp in microseconds.
   readonly onFirstData: (timestampUs: number) => void;
 
   // The recording's audio plan, which names the sink and the rate Chrome's encoder is configured at.
@@ -354,7 +367,7 @@ function uncompressedSink(writer: SampleFrameWriter): AudioSink {
  */
 export function startAudioEncoding(options: StartAudioEncodingOptions): AudioEncoding {
 
-  const { onError, onFirstData, plan, readable, writer } = options;
+  const { nowUs, onError, onFirstData, plan, readable, writer } = options;
 
   // The capture timestamp the next buffer is expected at, taken from the last buffer encoded, and null until the first, so every recording starts afresh.
   let expectedUs: number | null = null;
@@ -401,6 +414,13 @@ export function startAudioEncoding(options: StartAudioEncodingOptions): AudioEnc
   const take = (data: AudioData): void => {
 
     if(!seenFirstData) {
+
+      // A leading buffer stamped on the document's clock would carry the encoder's whole timeline ahead with it, and none of the recording's sound would ever meet
+      // its picture. The few milliseconds it holds are dropped, ahead of the first data it would otherwise report.
+      if((data.timestamp - nowUs()) > FOREIGN_CLOCK_TOLERANCE_US) {
+
+        return;
+      }
 
       seenFirstData = true;
       onFirstData(data.timestamp);

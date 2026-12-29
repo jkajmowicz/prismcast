@@ -923,6 +923,32 @@ describe("createSampleMuxer - each track's last arrival", () => {
     assert.deepEqual(driver.errors, [], "and nothing was refused");
   });
 
+  test("stamps no arrival for sound whose timestamps lie out of the picture's reach, on either side, and stamps it again once it is back", async () => {
+
+    // Sound stamped far from the picture is never written beside it, so counting it as arriving would hide a silent stream from the stream's monitor.
+    const clock = new TestClock();
+    const driver = createDriver(undefined, clock);
+
+    await driver.write(...descriptionFrames(), videoFrame(FIRST_KEY_US, true));
+    clock.advance(500);
+    await driver.write(audioFrame(FIRST_KEY_US - 10000000));
+
+    assert.equal(driver.muxer.lastSampleArrivals().audio, null, "sound ten seconds behind the picture is no arrival");
+
+    clock.advance(500);
+    await driver.write(audioFrame(FIRST_KEY_US));
+
+    const soundAt = clock.monotonic();
+
+    assert.equal(driver.muxer.lastSampleArrivals().audio, soundAt, "sound beside the picture is one");
+
+    clock.advance(500);
+    await driver.write(audioFrame(FIRST_KEY_US + 3600000000));
+
+    assert.equal(driver.muxer.lastSampleArrivals().audio, soundAt, "sound an hour ahead of the picture is none");
+    assert.deepEqual(driver.errors, [], "and nothing was refused");
+  });
+
   test("stamps each track's arrival on the monotonic reading when the time of day steps forward an hour and then back an hour", async () => {
 
     // The stream's monitor compares each arrival with its own monotonic reading, so an arrival stamped on the time of day would read an hour stale or an hour
