@@ -604,12 +604,13 @@ function stereoBuffer(timestamp: number, samples: readonly number[] = [ 0, 0 ], 
  * reached its callback, and the encoding is then stopped twice, which cancels the stream.
  * @param buffers - The buffers the track delivers, in order.
  * @param options - What the run states.
+ * @param options.nowUs - What the recording worker's clock reads throughout the run, in microseconds. A minute by default, past every row's buffers.
  * @param options.plan - The recording's audio plan. Chrome's encoder at 128 kbps by default.
  * @param options.state - The state the encoder reads once configured. "configured" by default.
  * @returns What the run did.
  */
-async function encodeAudio(buffers: readonly StubAudioData[], { plan = { bitsPerSecond: 128000, encoder: "chrome" }, state = "configured" }: { plan?: AudioPlan;
-  state?: CodecState; } = {}): Promise<AudioRun> {
+async function encodeAudio(buffers: readonly StubAudioData[], { nowUs = 60000000, plan = { bitsPerSecond: 128000, encoder: "chrome" },
+  state = "configured" }: { nowUs?: number; plan?: AudioPlan; state?: CodecState } = {}): Promise<AudioRun> {
 
   const configures: AudioEncoderConfig[] = [];
   const drained = Promise.withResolvers<undefined>();
@@ -686,7 +687,7 @@ async function encodeAudio(buffers: readonly StubAudioData[], { plan = { bitsPer
     }
   });
 
-  const encoding = startAudioEncoding({ onError: (error: unknown): void => { errors.push(error); },
+  const encoding = startAudioEncoding({ nowUs: (): number => nowUs, onError: (error: unknown): void => { errors.push(error); },
     onFirstData: (timestampUs: number): void => { firstData.push(timestampUs); }, plan, readable,
     writer: createSampleFrameWriter({ audioBitsPerSecond: plan.bitsPerSecond, socket: socket as unknown as WebSocket }) });
 
@@ -748,6 +749,27 @@ describe("startAudioEncoding - the Chrome encoder", () => {
     assert.deepEqual(run.frames, [], "and no gap is filled or reported");
     assert.deepEqual(run.firstData, [5000000], "the first buffer's capture time is still reported");
     assert.deepEqual(run.bufferCloses, [ 1, 1 ], "and every buffer is closed");
+  });
+
+  test("drops leading buffers stamped ahead of the worker's clock, so the encoder's timeline opens on the first buffer that reads on it", async () => {
+
+    // Chrome can stamp a recording's first buffer on the offscreen document's clock, which reads the document's whole age ahead of the worker's, and every buffer
+    // after it on the worker's own. The encoder stamps its chunks from the first buffer it is handed, so that one buffer would carry every chunk ahead with it.
+    const run = await encodeAudio([ stereoBuffer(3600000000), stereoBuffer(5000000), stereoBuffer(5010000) ], { nowUs: 5030000 });
+
+    assert.deepEqual(run.encoded, [ { frames: 480, silence: false, timestamp: 5000000 }, { frames: 480, silence: false, timestamp: 5010000 } ],
+      "the encoder opens on the first buffer on the worker's clock");
+    assert.deepEqual(run.firstData, [5000000], "the first data reported, which can place the video's clock, is that buffer's too");
+    assert.deepEqual(run.frames, [], "the buffer after the dropped one reads no gap");
+    assert.deepEqual(run.bufferCloses, [ 1, 1, 1 ], "and the dropped buffer is closed like any other");
+  });
+
+  test("takes a leading buffer stamped within the tolerance ahead of the worker's clock", async () => {
+
+    const run = await encodeAudio([ stereoBuffer(5000000), stereoBuffer(5010000) ], { nowUs: 4950000 });
+
+    assert.deepEqual(run.firstData, [5000000], "the first buffer is taken");
+    assert.equal(run.encoded.length, 2, "and both are encoded");
   });
 
   test("stop() closes the encoder once across repeated calls, cancels the track's stream and reports no error", async () => {

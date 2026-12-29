@@ -2637,7 +2637,8 @@ export function monitorPlaybackHealth(
      * delivers a tab's silence as audio frames like any other sound, so a sound track whose last frame is AUDIO_STALL_MS old while the picture's is newer than
      * that has stopped rather than gone quiet, and a fresh capture is the cure. A sound track that has delivered no frame yet is timed from the tick that first
      * read its capture session, because Chrome starts a capture's sound with its picture, so a capture that has given no sound that long after the check met it
-     * never started its sound. The guards are the staleness check's: a stream terminated mid-tick, a capture no segmenter has attached to and the recovery grace
+     * never started its sound. Sound stamped out of the picture's reach counts as none, because the muxer writes none of it beside the picture (see TrackArrivals in
+     * capture/mux/muxer.ts). The guards are the staleness check's: a stream terminated mid-tick, a capture no segmenter has attached to and the recovery grace
      * each answer nothing.
      *
      * While the ready tab's hold is armed, a ready tab of the channel's next source held beside the stream and a delivery window open, the stall answers the

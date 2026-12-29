@@ -47,6 +47,9 @@ const scope = self as DedicatedWorkerGlobalScope;
 const SOCKET_REFUSED_MESSAGE = "The capture extension could not open its recording socket.";
 const ENCODER_REFUSED_PREFIX = "The capture extension's encoder refused ";
 
+// Microseconds in a millisecond, which carries this worker's clock into the unit the audio buffers are stamped in.
+const MICROSECONDS_PER_MILLISECOND = 1000;
+
 /**
  * The recording's parts as its start prepared them: its audio plan, its settings, the worker's own clock pair, the video encoder's resolved configuration and
  * the frame writer.
@@ -271,8 +274,8 @@ function feed({ audio, video }: Extract<RecordingRequest, { type: "feed" }>): vo
 
     videoEncoding = startVideoEncoding({ config: resolved.config, keyFrameIntervalUs: settings.keyFrameIntervalUs, minFrameRate: settings.minFrameRate,
       onError: fail, onFirstFrame: (timestampUs: number) => { arrive("video", timestampUs); }, readable: video, shedBoundFrames: settings.shedBoundFrames, writer });
-    audioEncoding = startAudioEncoding({ onError: fail, onFirstData: (timestampUs: number) => { arrive("audio", timestampUs); }, plan: audioPlan, readable: audio,
-      writer });
+    audioEncoding = startAudioEncoding({ nowUs: () => performance.now() * MICROSECONDS_PER_MILLISECOND, onError: fail,
+      onFirstData: (timestampUs: number) => { arrive("audio", timestampUs); }, plan: audioPlan, readable: audio, writer });
 
     // The start's reply: the encoders the start resolved, the video's at the step the platform accepted and the audio's plan.
     void videoEncoding.firstKey.then(() => {

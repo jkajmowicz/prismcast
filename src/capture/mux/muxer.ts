@@ -42,6 +42,12 @@ import type { VideoClockMethod } from "../protocol.ts";
 // Microseconds in a millisecond, the unit startSkewMs, each AudioGap, each VideoGap and the VideoClock's latency answer in.
 const MICROSECONDS_PER_MILLISECOND = 1000;
 
+/* How far an audio sample's timestamp may lie from the newest video sample's, on either side, and still count as sound arriving, in microseconds. The tracks run
+ * within a fraction of a second of one another, and sound this far from the picture is held or dropped rather than written beside it, so the owner reads that
+ * track as stopped.
+ */
+const AUDIO_REACH_US = 5000000;
+
 /**
  * One gap the recording worker's audio pump met in its buffers' capture timestamps, as an audio gap frame reports it, in milliseconds.
  */
@@ -124,7 +130,8 @@ export interface VideoClock {
 }
 
 /**
- * When each track's last sample frame arrived, as the recording clock's monotonic reading in milliseconds, or null for a track that has delivered none. The
+ * When each track's last sample frame arrived, as the recording clock's monotonic reading in milliseconds, or null for a track that has delivered none. An audio
+ * sample out of the picture's reach, its timestamp more than AUDIO_REACH_US from the newest video sample's, does not count, because it plays beside no picture. The
  * stream's monitor compares each with its own monotonic reading of the same clock, so a step of the time of day reads no track as stopped or as arriving.
  */
 export interface TrackArrivals {
@@ -211,6 +218,9 @@ export function createSampleMuxer(options: SampleMuxerOptions): SampleMuxer {
   let audioDescription: { bitsPerSecond: number; config: Buffer } | null = null;
   let ended = false;
   let initWritten = false;
+
+  // The newest video sample's timestamp, which each audio sample's reach is read against, and null until the first video sample.
+  let newestVideoUs: number | null = null;
   let open: OpenFragment | null = null;
   let sequence = 0;
   let videoDescription: Buffer | null = null;
@@ -328,7 +338,10 @@ export function createSampleMuxer(options: SampleMuxerOptions): SampleMuxer {
           throw new Error("The recording sent an audio sample before its description.");
         }
 
-        arrivals.audio = clock.monotonic();
+        if((newestVideoUs === null) || (Math.abs(frame.timestampUs - newestVideoUs) <= AUDIO_REACH_US)) {
+
+          arrivals.audio = clock.monotonic();
+        }
 
         const placed = audio.place(frame);
 
@@ -400,6 +413,7 @@ export function createSampleMuxer(options: SampleMuxerOptions): SampleMuxer {
         }
 
         arrivals.video = clock.monotonic();
+        newestVideoUs = frame.timestampUs;
 
         const placed = video.place(frame);
 
